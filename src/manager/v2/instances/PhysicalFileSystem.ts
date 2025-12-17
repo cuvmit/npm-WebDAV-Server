@@ -26,6 +26,7 @@ import { join as pathJoin } from 'path'
 import { Errors } from '../../../Errors'
 import { Path } from '../Path'
 import * as fs from 'fs'
+import * as nodepath from 'path'
 
 export class PhysicalFileSystemResource
 {
@@ -120,21 +121,13 @@ export class PhysicalFileSystem extends FileSystem
         }
 
         if(ctx.type.isDirectory)
+        {
             fs.mkdir(realPath, callback);
+        }
         else
         {
-            if(!fs.constants || !fs.constants.O_CREAT)
-            { // node v5.* and lower
-                fs.writeFile(realPath, Buffer.alloc(0), callback);
-            }
-            else
-            { // node v6.* and higher
-                fs.open(realPath, fs.constants.O_CREAT, (e, fd) => {
-                    if(e)
-                        return callback(e);
-                    fs.close(fd, callback);
-                })
-            }
+            // Don't create empty files
+            callback(undefined);
         }
     }
 
@@ -155,8 +148,9 @@ export class PhysicalFileSystem extends FileSystem
             if(type.isDirectory)
             {
                 if(ctx.depth === 0)
+                {
                     return fs.rmdir(realPath, callback);
-
+                }
                 this.readDir(ctx.context, path, (e, files) => {
                     let nb = files.length + 1;
                     const done = (e ?: Error) => {
@@ -170,7 +164,9 @@ export class PhysicalFileSystem extends FileSystem
                         }
                         
                         if(--nb === 0)
+                        {
                             fs.rmdir(realPath, callback);
+                        }
                     }
 
                     files.forEach((file) => this.delete(ctx.context, path.getChildPath(file), ctx.depth === -1 ? -1 : ctx.depth - 1, done));
@@ -178,35 +174,46 @@ export class PhysicalFileSystem extends FileSystem
                 })
             }
             else
+            {
                 fs.unlink(realPath, callback);
+            }
         })
     }
 
     protected _openWriteStream(path : Path, ctx : OpenWriteStreamInfo, callback : ReturnCallback<Writable>) : void
     {
-        const { realPath, resource } = this.getRealPath(path);
+        const { resource } = this.getRealPath(path);
 
-        fs.open(realPath, 'w+', (e, fd) => {
-            if(e)
-                return callback(Errors.ResourceNotFound);
-            
-            if(!resource)
-                this.resources[path.toString()] = new PhysicalFileSystemResource();
-            
-            callback(null, fs.createWriteStream(null, { fd }));
-        })
+        if(!resource)
+            this.resources[path.toString()] = new PhysicalFileSystemResource();
+        try {
+            const { dir, name, ext } = nodepath.parse(path.toString());
+            const ts = new Date().getTime();
+            const newPath = new Path(nodepath.join(dir, `${name}-${ts}${ext}`));
+            const rp = this.getRealPath(newPath);
+            const wstream = fs.createWriteStream(rp.realPath);
+            wstream.on('close', () => {
+                this.emit('write-finished', ctx.context, newPath, { bytesWritten: wstream.bytesWritten });
+            });
+            callback(null, wstream);
+        } catch (err) { 
+            console.error('Unexpected createWriteStream error');
+            console.error(err);
+            callback(err);
+        }
     }
 
     protected _openReadStream(path : Path, ctx : OpenReadStreamInfo, callback : ReturnCallback<Readable>) : void
     {
         const { realPath } = this.getRealPath(path);
 
-        fs.open(realPath, 'r', (e, fd) => {
-            if(e)
-                return callback(Errors.ResourceNotFound);
-            
-            callback(null, fs.createReadStream(null, { fd }));
-        })
+        try {
+            callback(null, fs.createReadStream(realPath));
+        } catch (e) {
+            console.error('Unexpected createReadStream error');
+            console.error(e);
+            callback(e);
+        }
     }
 
     protected _move(pathFrom : Path, pathTo : Path, ctx : MoveInfo, callback : ReturnCallback<boolean>) : void
@@ -215,33 +222,49 @@ export class PhysicalFileSystem extends FileSystem
         const { realPath: realPathTo } = this.getRealPath(pathTo);
 
         const rename = (overwritten) => {
-            fs.rename(realPathFrom, realPathTo, (e) => {
-                if(e)
-                    return callback(e);
-
+            try 
+            {
+                const rs = fs.createReadStream(realPathFrom);
+                const ws = fs.createWriteStream(realPathTo);
+                rs.pipe(ws);
+            } 
+            catch (e) 
+            {
+                console.error('Unexpected rename error');
+                console.error(e);
+                return callback(e);
+            }
+            fs.unlink(realPathFrom, (e) => {
+                if (e) return callback(e);
                 this.resources[realPathTo] = this.resources[realPathFrom];
                 delete this.resources[realPathFrom];
                 callback(null, overwritten);
             });
         };
 
-        fs.access(realPathTo, (e) => {
-            if(e)
-            { // destination doesn't exist
-                rename(false);
-            }
-            else
-            { // destination exists
-                if(!ctx.overwrite)
-                    return callback(Errors.ResourceAlreadyExists);
-                
-                this.delete(ctx.context, pathTo, (e) => {
-                    if(e)
-                        return callback(e);
-                    rename(true);
-                });
-            }
-        })
+        try {
+            fs.access(realPathTo, (e) => {
+                if(e)
+                { // destination doesn't exist
+                    rename(false);
+                }
+                else
+                { // destination exists
+                    if(!ctx.overwrite)
+                        return callback(Errors.ResourceAlreadyExists);
+                    
+                    this.delete(ctx.context, pathTo, (e) => {
+                        if(e)
+                            return callback(e);
+                        rename(true);
+                    });
+                }
+            });
+        } catch (e) {
+            console.error('Unexpected access error');
+            console.error(e);
+            callback(e);
+        }
     }
 
     protected _size(path : Path, ctx : SizeInfo, callback : ReturnCallback<number>) : void
@@ -283,21 +306,37 @@ export class PhysicalFileSystem extends FileSystem
     {
         const { realPath } = this.getRealPath(path);
 
-        fs.readdir(realPath, (e, files) => {
-            callback(e ? Errors.ResourceNotFound : null, files);
-        });
+        try {
+            fs.readdir(realPath, (e, files) => {
+                if (e) {
+                    console.error('readdir error');
+                    console.error(e);
+                }
+                callback(e ? Errors.ResourceNotFound : null, files);
+            });
+        } catch (e) {
+            console.error('Unexpected readdir error');
+            console.error(e);
+            callback(e);
+        }
     }
     
     protected getStatProperty(path : Path, ctx : any, propertyName : string, callback : ReturnCallback<any>) : void
     {
         const { realPath } = this.getRealPath(path);
 
-        fs.stat(realPath, (e, stat) => {
-            if(e)
-                return callback(Errors.ResourceNotFound);
-            
-            callback(null, stat[propertyName]);
-        })
+        try {
+            fs.stat(realPath, (e, stat) => {
+                if(e)
+                    return callback(Errors.ResourceNotFound);
+                
+                callback(null, stat[propertyName]);
+            });
+        } catch (e) {
+            console.error('Unexpected stat error');
+            console.error(e);
+            callback(e);
+        }
     }
     protected getStatDateProperty(path : Path, ctx : any, propertyName : string, callback : ReturnCallback<number>) : void
     {
@@ -318,11 +357,17 @@ export class PhysicalFileSystem extends FileSystem
     {
         const { realPath } = this.getRealPath(path);
 
-        fs.stat(realPath, (e, stat) => {
-            if(e)
-                return callback(Errors.ResourceNotFound);
-            
-            callback(null, stat.isDirectory() ? ResourceType.Directory : ResourceType.File);
-        })
+        try {
+            fs.stat(realPath, (e, stat) => {
+                if(e)
+                    return callback(Errors.ResourceNotFound);
+                
+                callback(null, stat.isDirectory() ? ResourceType.Directory : ResourceType.File);
+            });
+        } catch (e) {
+            console.error('Unexpected stat error');
+            console.error(e);
+            callback(e);
+        }
     }
 }

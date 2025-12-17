@@ -21,7 +21,7 @@ import { SerializedData, FileSystemSerializer } from '../../../manager/v2/export
 
 export type WebDAVServerStartCallback = (server ?: http.Server) => void;
 
-export type FileSystemEvent = 'create' | 'delete' | 'openReadStream' | 'openWriteStream' | 'move' | 'copy' | 'rename' |
+export type FileSystemEvent = 'create' | 'delete' | 'openReadStream' | 'openWriteStream' | 'move' | 'copy' | 'rename' | 'write-finished' |
                               'before-create' | 'before-delete' | 'before-openReadStream' | 'before-openWriteStream' | 'before-move' | 'before-copy' | 'before-rename';
 export type ServerEvent = FileSystemEvent;
 export type EventCallback = (ctx : RequestContext, fs : FileSystem, path : Path, data ?: any) => void;

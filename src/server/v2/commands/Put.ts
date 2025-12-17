@@ -13,6 +13,11 @@ export default class implements HTTPMethod
     chunked(ctx : HTTPRequestContext, inputStream : Readable, callback : () => void)
     {
         const targetSource = ctx.headers.isSource;
+        // Just return success for zero length content
+        if (ctx.headers.contentLength === 0 ){
+            ctx.setCode(HTTPCodes.Created);
+            return callback();
+        }
 
         ctx.getResource((e, r) => {
             ctx.checkIfHeader(r, () => {
